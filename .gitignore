@@ -30,3 +30,15 @@
 *.exe
 *.out
 *.app
+
+# Node.js
+node_modules/
+package-lock.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+server_side/node_express_server/node_modules/

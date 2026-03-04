@@ -1,0 +1,8 @@
+StreamCipher	KEYWORD1
+setKey	KEYWORD2
+encStart	KEYWORD2
+decStart	KEYWORD2
+encChar	KEYWORD2
+decChar	KEYWORD2
+encString	KEYWORD2
+decString	KEYWORD2
