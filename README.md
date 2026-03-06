@@ -1,10 +1,10 @@
 # StreamCipher
 
-Lightweight stream cipher library for Arduino / ESP32 with matching server-side implementations in **Node.js** and **Python**. Designed for easy encrypted TCP communication between microcontrollers and web servers. Use this if you want to avoid heavy TLS overhead and not too nitpicking about security. It's crackable, but it would take someone a huge effort to crack it.
+Lightweight stream cipher library for Arduino / ESP32 with matching server-side implementations in **Node.js** and **Python**. Designed for easy encrypted TCP communication between microcontrollers and web servers. Use this if you want to avoid heavy TLS overhead and not too nitpicky about security. It's crackable, but it would take someone a huge effort to crack it.
 
-- Byte-at-a-time encryption — no block size, no padding, no buffering
-- Tiny footprint — runs on ATmega328P or ESP32
-- Cross-platform — identical output on C++, JavaScript, and Python
+- Byte-at-a-time encryption, no block size, no padding, no buffering
+- Tiny footprint, runs on ATmega328P or ESP32
+- Cross-platform, identical output on C++, JavaScript, and Python
 - Independent encrypt / decrypt streams (full-duplex)
 
 ## Installation
@@ -84,17 +84,49 @@ The included examples and servers use a simple **length-prefixed binary frame** 
 
 This keeps framing simple and works reliably over TCP's byte-stream model.
 
+### Sync Handshake
+
+Before any encryption begins, both sides perform a **sync handshake** to ensure cipher states are aligned. Each side sends three backspace bytes (`\b\b\b`, i.e. `0x08 0x08 0x08`) as raw plain text immediately after the TCP connection is established, then waits until it receives the same three bytes from the other side. Only after both sides have exchanged the sync marker do they call `encStart()` / `decStart()` and begin encrypted communication.
+
+This eliminates timing-related desync issues where one side might start encrypting before the other is ready.
+
+```
+TCP connected
+  ┌─ ESP32:  send 0x08 0x08 0x08 → wait for 0x08 0x08 0x08
+  └─ Server: send 0x08 0x08 0x08 → wait for 0x08 0x08 0x08
+  Both sides: sync received → encStart() / decStart()
+```
+
+### Nonce Exchange
+
+To prevent the "two-time pad" problem (identical keystreams when reconnecting with the same key), both sides send a **random nonce frame** as the very first encrypted message after the sync handshake. The server generates 8 cryptographically random bytes (`crypto.randomBytes` / `os.urandom`). The Arduino builds its nonce from two `millis()` calls, split into 8 bytes in big-endian order so the least-predictable low bytes come last and maximally poison the cipher's accumulator state.
+
+Each side must **receive and decrypt** the other's nonce before sending any real messages — this advances the decrypt state to match the other side's encrypt state, keeping both streams in sync.
+
+```
+After sync handshake:
+  1. Server: sends 8-byte encrypted nonce frame
+  2. Arduino: blocks until server nonce received & decrypted (dec +8)
+  3. Arduino: sends 8-byte encrypted nonce frame + greeting
+  4. Server: receives Arduino nonce, decrypts (dec +8), activates connection
+  5. Both sides: enc and dec states are now aligned → normal messaging
+```
+
+The nonce frame uses the same length-prefixed format as regular messages (`[0x00, 0x08, <8 encrypted bytes>]`). The server dashboard displays nonce bytes in hex (e.g. `[0xAB][0x3F]...`) so you can verify the exchange is happening.
+
 ## Examples
 
 ### BasicUsage
 
-Standalone encryption/decryption demo — no network required. Encrypts a string, decrypts it, and prints the results to Serial.
+Standalone encryption/decryption demo, no network required. Encrypts a string, decrypts it, and prints the results to Serial.
 
 **Location:** `examples/BasicUsage/BasicUsage.ino`
 
 ### ESP32 TCP Demo
 
 Full bidirectional encrypted TCP communication between an ESP32 and a server. Sends periodic telemetry (uptime, heap, RSSI) and forwards Serial Monitor input to the server. Receives and displays encrypted replies.
+
+On each new connection the sketch performs a [sync handshake](#sync-handshake) (`\b\b\b` exchange) to align cipher state, then a [nonce exchange](#nonce-exchange) (8 random encrypted bytes each way) to prevent keystream reuse across sessions. The Arduino blocks until both the sync and the server's nonce are received before sending any data.
 
 **Location:** `examples/TCP_secure_connection/TCP_secure_connection.ino`
 
@@ -193,13 +225,72 @@ StreamCipher/
 
 ## Security Notes
 
-- This is a **lightweight stream cipher** — it is not AES, ChaCha20, or any standardized algorithm. It is designed for resource-constrained environments where standard TLS is impractical.
-- The cipher uses an 8-byte constant, 4-pass key derivation, and an internal state accumulator to generate the keystream.
-- **The shared secret must be kept private.** Anyone with the key can decrypt the traffic.
-- Both sides must reset cipher state (`encStart()` / `decStart()`) at the same point — typically at the start of each TCP connection.
-- Avoid using generic/predictable preambles in the beginning after `encStart()`. For example, don't start with "hello" or "GET / HTTP/1.1". The more unpredictable the beginning, the better the security for the whole session as it accumulates.
-- For applications requiring certified security, consider hardware-accelerated AES or TLS where supported.
+- The shared secret must be kept private, obviously. Anyone with the key can decrypt the traffic.
+- Both sides must reset cipher state (`encStart()` / `decStart()`) at the same point. The included examples handle this automatically via the [sync handshake](#sync-handshake).
+- The [nonce exchange](#nonce-exchange) ensures every session starts at a unique, unpredictable keystream offset — even if the same key is reused across connections. **Always send a nonce as the first encrypted data after `encStart()`.**
+- Avoid using generic/predictable preambles after the nonce. For example, don't start with "hello" or "GET / HTTP/1.1". The more unpredictable the beginning, the better the security for the whole session as the state accumulates.
+- The server dashboards display non-ASCII / non-printable bytes as hex (e.g. `[0xAB]`) so you can verify nonce frames are being exchanged correctly.
 
-## License
 
-This project is licensed under the [GNU General Public License v3.0](LICENSE).
+## What Would It Take to Crack It?
+
+This section gives an honest assessment of the cipher's strength and what an attacker would need.
+
+### What the attacker is up against
+
+The cipher's internal state at any point in a stream depends on three things: the 16-byte derived key (128 bits), an 8-bit counter `_enc_i`, an 8-bit key-index `_enc_c`, and an 8-bit accumulator `_enc_state`. The keystream byte is generated through addition, XOR, and rotation mixing before being XORed with plaintext, so the output is not a simple lookup.
+
+| Parameter | Size |
+|---|---|
+| Derived key | 16 bytes (128 bits) |
+| Key-index counter `c` | 8 bits (cycles over 16 positions) |
+| Byte counter `i` | 8 bits |
+| State accumulator | 8 bits |
+| `_cip` constant | 8 bytes (public, embedded in `StreamCipher.cpp`, change it if you want) |
+
+### Brute-force the passphrase
+
+The passphrase can be 2–15 printable ASCII characters. For a random passphrase using the full printable range (~95 characters), the search space is:
+
+| Length | Combinations | Time at 1 billion tries/sec |
+|---|---|---|
+| 6 chars | ~735 billion | ~12 minutes |
+| 8 chars | ~6.6 quadrillion | ~77 days |
+| 10 chars | ~59 quintillion | ~1,900 years |
+| 12 chars | ~540 sextillion | ~17 million years |
+| 15 chars | ~46 octillion | ~1.5 billion years |
+
+**Bottom line:** A short or dictionary-based passphrase (e.g. `hello`, `1234`) can be brute-forced in seconds. A random 10+ character passphrase with symbols is not practical to brute-force. If you do want to use a rememberable english phrase then I suggest you change `_cip` at the begining of `StreamCipher.cpp`, which will help garble your memorable phrase.
+
+### Brute-force the derived key directly
+
+The key derivation produces a 16-byte (128-bit) key. Brute-forcing the derived key directly means searching $2^{128}$ possibilities, that's ~$3.4 \times 10^{38}$ keys. At 1 billion keys/sec, that's about $10^{22}$ years. This is not feasible.
+
+### Known-plaintext attack
+
+If an attacker knows (or can guess) the plaintext of a captured message, they can recover the keystream for those byte positions by XORing plaintext with ciphertext. However:
+
+- The keystream depends on the derived key **and** a running accumulator (`_enc_state += ks`). Each keystream byte changes the internal state, so knowing one keystream byte doesn't trivially reveal the next.
+- To recover the key from the keystream, the attacker must solve a system of non-linear equations involving addition, XOR, and bit-rotation across 16 key bytes, not a simple table lookup.
+- **But:** the internal state is only 8 bits wide. If the attacker knows ~256+ consecutive plaintext bytes, they could try all 256 possible `_enc_state` values at the boundary and work backwards to narrow the key. This is the cipher's weakest point.
+
+**Mitigation:** Don't send long messages with guessable content. Vary your payloads. The security advice about avoiding predictable preambles applies here. If the first few bytes are unpredictable, the attacker can't get a foothold.
+
+### Statistical / cryptanalytic attacks
+
+- **State width:** The accumulator is only 8 bits, so after at most 256 byte positions the internal state starts cycling. A sophisticated attacker with enough ciphertext (thousands of bytes from the same session) could detect statistical biases in the keystream.
+- **Two-time pad without nonce:** Every connection with the same key would start with the same keystream if no nonce were used. If the attacker captures two such sessions, the XOR of both ciphertexts cancels the keystream and reveals the XOR of both plaintexts (a classic "two-time pad" attack). The included examples mitigate this with a [sync handshake](#sync-handshake) followed by a [nonce exchange](#nonce-exchange) at the start of each connection — the random nonce bytes advance the cipher to a unique offset every time. **If you roll your own protocol, always send random nonce bytes as the first encrypted data after `encStart()`.**
+- **Lack of authentication:** There is no MAC or HMAC, the cipher provides confidentiality only. An attacker who can intercept and modify traffic could flip ciphertext bits to flip the corresponding plaintext bits (bit-flipping attack).
+
+### Realistic threat assessment
+
+| Attacker | Effort | Outcome |
+|---|---|---|
+| Wireshark sniffer | Low | Can capture traffic, but can't decrypt without the key |
+| Determined attacker with known plaintext | Moderate | Could recover key if they guess ~256+ bytes of a session and the passphrase is short |
+| Cryptanalyst with many captured sessions | High | Could exploit two-time pad if nonce is not used and sessions start with identical content; could detect statistical biases in long streams |
+
+### TLDR
+
+This cipher is **not designed to resist a dedicated cryptanalyst** — it's designed to be a practical encryption layer that stops passive eavesdropping and raises the bar significantly above plaintext. For IoT sensor data, hobby projects, and non-critical telemetry, it provides meaningful protection with near-zero overhead. Use a strong random passphrase (10+ characters with symbols), always use the [sync + nonce](#sync-handshake) protocol (or your own equivalent), keep your messages varied, and it will serve you well.
+

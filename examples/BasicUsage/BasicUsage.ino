@@ -1,3 +1,11 @@
+/*
+Basic internal encrypt and decrypt example using StreamCipher.
+This demonstrates how to use the library for simple byte-by-byte encryption and decryption of strings, as well as streaming encryption of serial input.
+
+https://github.com/tabahi/StreamCipher
+*/
+
+
 #include <StreamCipher.h>
 
 StreamCipher cipher;

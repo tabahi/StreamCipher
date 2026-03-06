@@ -12,6 +12,7 @@ Usage:
 Then open http://localhost:3000
 """
 
+import os
 import socket
 import struct
 import threading
@@ -48,6 +49,47 @@ def add_message(from_who, text):
             messages.pop(0)
 
 
+# Format string with non-ASCII / non-printable bytes shown as hex
+def format_non_ascii(s):
+    result = []
+    for ch in s:
+        code = ord(ch)
+        if 32 <= code <= 126:
+            result.append(ch)
+        else:
+            result.append(f"[0x{code:02X}]")
+    return "".join(result)
+
+
+# Send a nonce (random encrypted data) to advance the cipher state
+def send_nonce(conn, cipher):
+    nonce = os.urandom(8)
+    encrypted = bytearray()
+    for b in nonce:
+        encrypted.append(cipher.enc_char(b))
+    frame = struct.pack(">H", len(encrypted)) + bytes(encrypted)
+    conn.sendall(frame)
+    nonce_hex = " ".join(f"0x{b:02X}" for b in nonce)
+    add_message("Nonce", f"Server nonce sent: [{nonce_hex}]")
+    print(f"[TCP] Server nonce sent: [{nonce_hex}]")
+
+
+# Blocking receive: read exactly n bytes from socket
+def recv_exact(conn, n, timeout=5.0):
+    conn.settimeout(timeout)
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    conn.settimeout(None)
+    return buf
+
+
+SYNC_MARKER = bytes([0x08, 0x08, 0x08])
+
+
 def send_to_esp32(text):
     global active_conn, active_cipher
     with conn_lock:
@@ -73,19 +115,52 @@ def handle_tcp_client(conn, addr):
     print(f"[TCP] ESP32 connected from {addr[0]}:{addr[1]}")
 
     cipher = StreamCipher(SHARED_SECRET)
-    with conn_lock:
-        active_conn   = conn
-        active_cipher = cipher
     add_message("System", f"ESP32 connected from {addr[0]}:{addr[1]}")
 
-    buf = b""
+    # --- Sync handshake: send \b\b\b and wait for \b\b\b ---
+    try:
+        conn.sendall(SYNC_MARKER)
+        print(f"[TCP] Sync marker sent to {addr[0]}:{addr[1]}")
+
+        # Wait for sync marker from ESP32
+        sync_buf = b""
+        conn.settimeout(5.0)
+        while True:
+            chunk = conn.recv(64)
+            if not chunk:
+                print(f"[TCP] Connection lost during sync ({addr[0]}:{addr[1]})")
+                conn.close()
+                return
+            sync_buf += chunk
+            idx = sync_buf.find(SYNC_MARKER)
+            if idx >= 0:
+                leftover = sync_buf[idx + 3:]
+                break
+            if len(sync_buf) > 64:
+                print(f"[TCP] Sync failed from {addr[0]}:{addr[1]} — closing")
+                conn.close()
+                return
+        conn.settimeout(None)
+        print(f"[TCP] Sync marker received from {addr[0]}:{addr[1]}")
+        add_message("System", "Sync OK \u2014 encryption active")
+
+        # Reset cipher state (both sides do this after sync)
+        cipher.enc_start()
+        cipher.dec_start()
+
+        # Send server nonce
+        send_nonce(conn, cipher)
+
+    except Exception as exc:
+        print(f"[TCP] Sync/nonce error: {exc}")
+        conn.close()
+        return
+
+    buf = leftover
+    is_first_frame = True
     try:
         while True:
-            data = conn.recv(1024)
-            if not data:
-                break
-            buf += data
-
+            # Process any complete frames already in buf
             while len(buf) >= 2:
                 msg_len = struct.unpack(">H", buf[:2])[0]
                 if msg_len == 0 or msg_len > 512:
@@ -97,8 +172,25 @@ def handle_tcp_client(conn, addr):
                 decrypted = cipher.dec_string(buf[2 : 2 + msg_len])
                 buf = buf[2 + msg_len :]
 
-                add_message("ESP32", decrypted)
-                print(f"[ESP32  -> Server] {decrypted}")
+                display = format_non_ascii(decrypted)
+                if is_first_frame:
+                    add_message("Nonce", f"ESP32 nonce: {display}")
+                    print(f"[ESP32  Nonce    ] {display}")
+                    is_first_frame = False
+
+                    # Activate connection only after both nonces exchanged
+                    with conn_lock:
+                        active_conn   = conn
+                        active_cipher = cipher
+                else:
+                    add_message("ESP32", display)
+                    print(f"[ESP32  -> Server] {display}")
+
+            data = conn.recv(1024)
+            if not data:
+                break
+            buf += data
+
     except Exception as exc:
         print(f"[TCP] Error: {exc}")
     finally:
@@ -172,6 +264,7 @@ HTML_PAGE = f"""<!DOCTYPE html>
   .m .esp{{color:#00d4ff;font-weight:700}}
   .m .srv{{color:#ff6b6b;font-weight:700}}
   .m .sys{{color:#aaa;font-style:italic}}
+  .m .non{{color:#ffa726;font-weight:700}}
   .bar{{display:flex;gap:8px}}
   .bar input{{flex:1;padding:10px 14px;border-radius:6px;border:1px solid #1e1e3a;
              background:#151528;color:#d4d4d4;font-size:1rem}}
@@ -204,7 +297,7 @@ async function poll(){{
     const log=document.getElementById('log');
     d.messages.forEach(m=>{{
       const e=document.createElement('div');e.className='m';
-      const fc=m.from==='ESP32'?'esp':m.from==='Server'?'srv':'sys';
+      const fc=m.from==='ESP32'?'esp':m.from==='Server'?'srv':m.from==='Nonce'?'non':'sys';
       e.innerHTML='<span class="t">'+m.time+'</span><span class="'+fc+'">['+m.from+']</span> '+esc(m.text);
       log.appendChild(e);n++;
     }});

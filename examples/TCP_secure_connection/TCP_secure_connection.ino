@@ -15,14 +15,18 @@
  *   5. Flash this sketch, open Serial Monitor at 115200 baud
  *   6. Open http://<server-ip>:3000 in a browser to see messages
  *   7. Type in Serial Monitor to send custom messages to the server
+
+  The server side code for either node.js or Python can be found at: https://github.com/tabahi/StreamCipher/tree/main/server_side
+
+ https://github.com/tabahi/StreamCipher
  */
 
 #include <WiFi.h>
 #include <StreamCipher.h>
 
 // ===== Configuration — edit these to match your setup =====
-const char*    ssid         = "WiFi_Name";      // Your WiFi SSID
-const char*    wifiPassword = "WiFi_Pass";      // Your WiFi password
+const char*    ssid         = "WiFi SSID";      // Your WiFi SSID
+const char*    wifiPassword = "WiFi password";      // Your WiFi password
 const char*    serverIP     = "192.168.137.1";  // Server IP address (default Windows hotspot)
 const uint16_t serverPort   = 2096;             // TCP port (match server)
 const char*    sharedSecret = "mY_$ecret_keY"; // Encryption key (match server)
@@ -31,7 +35,7 @@ const unsigned long SEND_INTERVAL = 10000; // Auto-send every 10 seconds
 // ==========================================================
 
 StreamCipher cipher;
-WiFiClient   tcpClient;
+WiFiClient   tcpClient; // could also be an ethernet or gprs client - it's not a dependency
 
 unsigned long lastSendTime  = 0;
 uint32_t      messageCount  = 0;
@@ -42,6 +46,9 @@ uint16_t rxBytesRead    = 0;
 bool     rxReadingHeader = true;
 uint8_t  rxHeader[2];
 String   rxMessage;
+
+
+
 
 // --------------------------------------------------------
 void setup()
@@ -89,6 +96,9 @@ void sendEncrypted(const char* msg)
 
   tcpClient.flush();
 }
+
+
+
 
 // ---- Non-blocking receive (call each loop iteration) ----
 void receiveMessages()
@@ -140,6 +150,83 @@ String readSerialLine()
   return "";
 }
 
+
+
+
+// ---- Sync handshake: send and wait for \b\b\b ----------
+bool waitForSync(WiFiClient *client, unsigned long timeoutMs = 5000)
+{
+  // Send sync marker (plain text, not encrypted)
+  const uint8_t syncMarker[3] = {0x08, 0x08, 0x08};
+  client->write(syncMarker, 3);
+  client->flush();
+  Serial.print(F("Sync sent, waiting... "));
+
+  // Wait for 3 consecutive 0x08 bytes from server
+  unsigned long start = millis();
+  uint8_t syncCount = 0;
+  while (syncCount < 3) {
+    if (millis() - start > timeoutMs) {
+      Serial.println(F("Sync timeout!"));
+      return false;
+    }
+    if (client->available()) {
+      uint8_t b = client->read();
+      if (b == 0x08) syncCount++;
+      else           syncCount = 0; // reset on unexpected byte
+    }
+    delay(1);
+  }
+  Serial.println(F("Sync OK!"));
+  return true;
+}
+
+
+
+
+
+// ---- Blocking receive: wait for and consume the server's nonce frame ---
+bool receiveServerNonce(WiFiClient *client, unsigned long timeoutMs = 5000)
+{
+  // The server sends an 8-byte nonce as a length-prefixed frame:
+  //   [0x00, 0x08, E0, E1, E2, E3, E4, E5, E6, E7]
+  // We must read and decrypt it here to advance dec state by 8,
+  // matching the server's enc state.
+
+  Serial.print(F("Waiting for server nonce... "));
+  unsigned long start = millis();
+
+  // 1. Read 2-byte header
+  while (client->available() < 2) {
+    if (millis() - start > timeoutMs) { Serial.println(F("timeout (header)")); return false; }
+    delay(1);
+  }
+  uint8_t h0 = client->read();
+  uint8_t h1 = client->read();
+  uint16_t nonceLen = ((uint16_t)h0 << 8) | h1;
+
+  if (nonceLen == 0 || nonceLen > 64) {
+    Serial.printf("bad nonce length: %u\n", nonceLen);
+    return false;
+  }
+
+  // 2. Read and decrypt payload
+  while (client->available() < (int)nonceLen) {
+    if (millis() - start > timeoutMs) { Serial.println(F("timeout (payload)")); return false; }
+    delay(1);
+  }
+  Serial.printf("OK (%u bytes dec)\n", nonceLen);
+  for (uint16_t i = 0; i < nonceLen; i++) {
+    cipher.decChar(client->read());   // decrypt & discard — advances dec state
+  }
+  return true;
+}
+
+
+
+
+
+
 // ---- Connect (or reconnect) to the TCP server -----------
 bool connectToServer()
 {
@@ -148,9 +235,25 @@ bool connectToServer()
   if (tcpClient.connect(serverIP, serverPort)) {
     Serial.println(F("Connected!"));
 
+    // Sync handshake — both sides send/receive \b\b\b before encryption
+    if (!waitForSync(&tcpClient)) {
+      tcpClient.stop();
+      return false;
+    }
+
     // Reset cipher & receive state for the new connection
     cipher.encStart();
     cipher.decStart();
+
+    // Receive the server's nonce first (blocking) — aligns dec with server's enc
+    if (!receiveServerNonce(&tcpClient)) {
+      Serial.println(F("Server nonce failed — disconnecting."));
+      tcpClient.stop();
+      return false;
+    }
+
+    // Now send our nonce + greeting
+    sendNonce(&tcpClient);  // send Nonce just after the encStart() to secure stream
     rxReadingHeader = true;
     rxBytesRead     = 0;
     rxMessage       = "";
@@ -168,6 +271,41 @@ bool connectToServer()
   Serial.println(F("Failed."));
   return false;
 }
+
+
+
+
+// ---- send Nonce (random data). It helps accumulate randomness for security -----------
+void sendNonce(WiFiClient *TCPClientObj)
+{
+  unsigned long m1 = millis();
+  uint8_t nonce[8];
+  // Byte-split millis() with MSB first so the least-predictable bits
+  // (low bytes, which change fastest) land at the end of each half.
+  // Since the cipher's state accumulates, the unpredictable tail
+  // poisons the keystream position for all subsequent bytes.
+  nonce[0] = (uint8_t)(m1 >> 24); nonce[1] = (uint8_t)(m1 >> 16);
+  nonce[2] = (uint8_t)(m1 >> 8);  nonce[3] = (uint8_t)(m1);
+  
+  unsigned long m2 = millis();
+  nonce[4] = (uint8_t)(m2 >> 24); nonce[5] = (uint8_t)(m2 >> 16);
+  nonce[6] = (uint8_t)(m2 >> 8);  nonce[7] = (uint8_t)(m2);
+
+  // Send as length-prefixed encrypted frame
+  TCPClientObj->write((uint8_t)0);
+  TCPClientObj->write((uint8_t)8);
+  for (uint8_t i = 0; i < 8; i++)
+    TCPClientObj->write(cipher.encChar(nonce[i]));
+  TCPClientObj->flush();
+}
+
+
+
+
+
+
+
+
 
 // ---- Main loop ------------------------------------------
 void loop()

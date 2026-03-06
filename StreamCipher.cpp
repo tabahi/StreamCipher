@@ -57,6 +57,8 @@ void StreamCipher::encStart()
   _enc_state = 0;
 }
 
+
+
 void StreamCipher::decStart()
 {
   _dec_c = _key[0] % _key_len;

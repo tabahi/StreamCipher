@@ -42,3 +42,6 @@ __pycache__/
 .venv/
 venv/
 server_side/node_express_server/node_modules/
+notes.txt
+
+

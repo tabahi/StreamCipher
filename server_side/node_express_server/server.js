@@ -13,6 +13,7 @@
  */
 
 const net     = require('net');
+const crypto  = require('crypto');
 const express = require('express');
 const { StreamCipher } = require('./streamcipher');
 
@@ -36,6 +37,35 @@ function addMessage(from, text) {
   if (messages.length > 500) messages.shift();
 }
 
+// Format string with non-ASCII / non-printable bytes shown as hex
+function formatNonAscii(str) {
+  let result = '';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 32 && code <= 126) {
+      result += str[i];
+    } else {
+      result += '[0x' + code.toString(16).toUpperCase().padStart(2, '0') + ']';
+    }
+  }
+  return result;
+}
+
+// Send a nonce (random encrypted data) to advance the cipher state
+function sendNonce(socket, cipher) {
+  const nonce = crypto.randomBytes(8);
+  const encrypted = Buffer.alloc(8);
+  for (let i = 0; i < 8; i++) {
+    encrypted[i] = cipher.encChar(nonce[i]).readUInt8(0);
+  }
+  const header = Buffer.alloc(2);
+  header.writeUInt16BE(8);
+  socket.write(Buffer.concat([header, encrypted]));
+  const nonceHex = Array.from(nonce).map(b => '0x' + b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+  addMessage('Nonce', `Server nonce sent: [${nonceHex}]`);
+  console.log(`[TCP] Server nonce sent: [${nonceHex}]`);
+}
+
 function sendToESP32(text) {
   if (!activeSocket || !activeCipher) return false;
   try {
@@ -53,20 +83,63 @@ function sendToESP32(text) {
 }
 
 // ===== TCP Server =====
+const SYNC_MARKER = Buffer.from([0x08, 0x08, 0x08]);
+
 const tcpServer = net.createServer((socket) => {
   const addr = socket.remoteAddress + ':' + socket.remotePort;
   console.log(`[TCP] ESP32 connected from ${addr}`);
 
   const cipher = new StreamCipher(SHARED_SECRET);
-  activeSocket = socket;
-  activeCipher = cipher;
   addMessage('System', `ESP32 connected from ${addr}`);
 
-  let rxBuf = Buffer.alloc(0);
+  // --- Sync handshake: send \b\b\b and wait for \b\b\b before encryption ---
+  socket.write(SYNC_MARKER);
+  console.log(`[TCP] Sync marker sent to ${addr}`);
+
+  let synced       = false;
+  let syncBuf      = Buffer.alloc(0);
+  let rxBuf        = Buffer.alloc(0);
+  let isFirstFrame = true;
 
   socket.on('data', (data) => {
-    rxBuf = Buffer.concat([rxBuf, data]);
+    // ---- Phase 1: waiting for sync marker ----
+    if (!synced) {
+      syncBuf = Buffer.concat([syncBuf, data]);
 
+      // Scan for three consecutive 0x08 bytes
+      for (let i = 0; i <= syncBuf.length - 3; i++) {
+        if (syncBuf[i] === 0x08 && syncBuf[i + 1] === 0x08 && syncBuf[i + 2] === 0x08) {
+          synced = true;
+          console.log(`[TCP] Sync marker received from ${addr}`);
+          addMessage('System', 'Sync OK — encryption active');
+
+          // Reset cipher state (both sides do this after sync)
+          cipher.encStart();
+          cipher.decStart();
+
+          // Send server nonce now that cipher is synced
+          sendNonce(socket, cipher);
+
+          // Any bytes after the sync marker are encrypted data
+          rxBuf = syncBuf.slice(i + 3);
+          syncBuf = Buffer.alloc(0);
+          break;
+        }
+      }
+
+      // Guard against stuck pre-sync buffer
+      if (!synced) {
+        if (syncBuf.length > 64) {
+          console.log(`[TCP] Sync failed from ${addr} — closing`);
+          socket.destroy();
+        }
+        return;
+      }
+    } else {
+      rxBuf = Buffer.concat([rxBuf, data]);
+    }
+
+    // ---- Phase 2: process length-prefixed encrypted frames ----
     while (rxBuf.length >= 2) {
       const msgLen = (rxBuf[0] << 8) | rxBuf[1];
       if (msgLen === 0 || msgLen > 512) { rxBuf = Buffer.alloc(0); break; }
@@ -75,8 +148,19 @@ const tcpServer = net.createServer((socket) => {
       const decrypted = cipher.decString(rxBuf.slice(2, 2 + msgLen));
       rxBuf = rxBuf.slice(2 + msgLen);
 
-      addMessage('ESP32', decrypted);
-      console.log(`[ESP32  -> Server] ${decrypted}`);
+      const display = formatNonAscii(decrypted);
+      if (isFirstFrame) {
+        addMessage('Nonce', `ESP32 nonce: ${display}`);
+        console.log(`[ESP32  Nonce    ] ${display}`);
+        isFirstFrame = false;
+
+        // Activate connection only after both nonces exchanged
+        activeSocket = socket;
+        activeCipher = cipher;
+      } else {
+        addMessage('ESP32', display);
+        console.log(`[ESP32  -> Server] ${display}`);
+      }
     }
   });
 
@@ -133,6 +217,7 @@ const HTML_PAGE = `<!DOCTYPE html>
   .m .esp{color:#00d4ff;font-weight:700}
   .m .srv{color:#ff6b6b;font-weight:700}
   .m .sys{color:#aaa;font-style:italic}
+  .m .non{color:#ffa726;font-weight:700}
   .bar{display:flex;gap:8px}
   .bar input{flex:1;padding:10px 14px;border-radius:6px;border:1px solid #1e1e3a;
              background:#151528;color:#d4d4d4;font-size:1rem}
@@ -165,7 +250,7 @@ async function poll(){
     const log=document.getElementById('log');
     d.messages.forEach(m=>{
       const e=document.createElement('div');e.className='m';
-      const fc=m.from==='ESP32'?'esp':m.from==='Server'?'srv':'sys';
+      const fc=m.from==='ESP32'?'esp':m.from==='Server'?'srv':m.from==='Nonce'?'non':'sys';
       e.innerHTML='<span class="t">'+m.time+'</span><span class="'+fc+'">['+m.from+']</span> '+esc(m.text);
       log.appendChild(e);n++;
     });
