@@ -1,6 +1,6 @@
 # StreamCipher
 
-Lightweight stream cipher library for Arduino / ESP32 with matching server-side implementations in **Node.js** and **Python**. Designed for easy encrypted TCP communication between microcontrollers and web servers. Use this if you want to avoid heavy TLS overhead and not too nitpicky about security. It's crackable, but it would take someone a huge effort to crack it.
+Lightweight stream cipher library for Arduino / ESP32 with matching server-side implementations in **Node.js** and **Python**. Designed for easy encrypted TCP communication between microcontrollers and web servers. Use this if you want to avoid heavy TLS overhead and not too nitpicky about security. It's crackable, but it would take someone a huge effort to crack it. If you're on ESP32, consider ChaCha20; if you're on AVR 8-bit hardware, this library is the practical choice
 
 - Byte-at-a-time encryption, no block size, no padding, no buffering
 - Tiny footprint, runs on ATmega328P or ESP32
